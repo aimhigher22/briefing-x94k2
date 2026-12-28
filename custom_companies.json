@@ -1,5 +1,16 @@
 [
   {
+    "id": "545o0snv",
+    "name": "Sky",
+    "category": "Major Groups",
+    "input_url": "https://skygroup.sky/en-gb/press/newsroom",
+    "hub_url": "",
+    "direct_active": false,
+    "probed": false,
+    "auto_seed": true,
+    "note": "Queued for cloud press-room detection..."
+  },
+  {
     "id": "4qwjh6ba",
     "name": "Woodcut Media",
     "category": "Factual, Documentary & Natural History",
