@@ -4,11 +4,11 @@
     "name": "Sky",
     "category": "Major Groups",
     "input_url": "https://skygroup.sky/en-gb/press/newsroom",
-    "hub_url": "",
-    "direct_active": false,
-    "probed": false,
+    "hub_url": "https://skygroup.sky/en-gb/press/newsroom",
+    "direct_active": true,
+    "probed": true,
     "auto_seed": true,
-    "note": "Queued for cloud press-room detection..."
+    "note": "Direct press feed active (2 articles)"
   },
   {
     "id": "4qwjh6ba",
