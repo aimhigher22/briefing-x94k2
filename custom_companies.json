@@ -1,1 +1,13 @@
-[]
+[
+  {
+    "id": "4qwjh6ba",
+    "name": "Woodcut Media",
+    "category": "Factual, Documentary & Natural History",
+    "input_url": "https://woodcutmedia.com/press/",
+    "hub_url": "",
+    "direct_active": false,
+    "probed": false,
+    "auto_seed": true,
+    "note": "Queued for cloud press-room detection..."
+  }
+]
