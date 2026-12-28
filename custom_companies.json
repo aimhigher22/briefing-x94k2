@@ -4,10 +4,10 @@
     "name": "Woodcut Media",
     "category": "Factual, Documentary & Natural History",
     "input_url": "https://woodcutmedia.com/press/",
-    "hub_url": "",
-    "direct_active": false,
-    "probed": false,
+    "hub_url": "https://woodcutmedia.com/press/",
+    "direct_active": true,
+    "probed": true,
     "auto_seed": true,
-    "note": "Queued for cloud press-room detection..."
+    "note": "Direct press feed active (40 articles)"
   }
 ]
