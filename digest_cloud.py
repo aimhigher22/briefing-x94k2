@@ -1,14 +1,15 @@
 import argparse
 import asyncio
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 import os
+from pathlib import Path
 import re
 import time
-import uuid
-import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
-from pathlib import Path
 from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlparse
+import xml.etree.ElementTree as ET
+from zoneinfo import ZoneInfo
 
 import httpx
 from bs4 import BeautifulSoup
@@ -20,6 +21,11 @@ try:
 except ImportError:
     genai = None
     types = None
+
+try:
+    UK_TZ = ZoneInfo("Europe/London")
+except Exception:
+    UK_TZ = timezone.utc
 
 STATE_FILE = Path("digest_state.json")
 CUSTOM_FILE = Path("custom_companies.json")
@@ -171,6 +177,234 @@ HTTP_HEADERS = {
 TRACKING_PARAMS = {"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "fbclid", "gclid"}
 GENERIC_HEADERS = {"news", "latest news", "our news", "press", "press releases", "blog", "media", "updates"}
 
+# ---------------------------------------------------------------------------
+# Original Publication Date & Time Extraction
+# ---------------------------------------------------------------------------
+MONTH_MAP = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+
+INLINE_DATE_PATTERNS = [
+    re.compile(r"\b(20[12]\d-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?)\b"),
+    re.compile(
+        r"\b(\d{1,2}(?:st|nd|rd|th)?\s+"
+        r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+        r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+        r",?\s+20[12]\d)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b((?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+        r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+        r"\s+\d{1,2}(?:st|nd|rd|th)?,?\s+20[12]\d)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b([0-3]?\d[/.-][01]?\d[/.-]20[12]\d)\b"),
+]
+
+ARTICLE_LD_TYPES = {"newsarticle", "article", "blogposting", "pressrelease", "report"}
+PAGE_LD_TYPES = {"webpage", "itempage"}
+SKIP_LD_TYPES = {"imageobject", "videoobject", "organization", "website", "person"}
+
+META_DATE_KEYS = (
+    "article:published_time", "og:published_time", "datepublished",
+    "publication_date", "publish-date", "parsely-pub-date", "sailthru.date",
+    "dc.date.issued", "dcterms.issued", "dcterms.created", "dc.date", "date",
+)
+
+
+def _format_uk_datetime(dt: datetime, has_clock_time: bool) -> tuple[str, str, bool]:
+    max_year = datetime.now(timezone.utc).year + 1
+    if dt.year < 2018 or dt.year > max_year:
+        raise ValueError("Year out of bounds")
+
+    if dt.tzinfo is None:
+        dt_uk = dt.replace(tzinfo=UK_TZ)
+    else:
+        dt_uk = dt.astimezone(UK_TZ)
+
+    show_clock = has_clock_time and (dt_uk.hour != 0 or dt_uk.minute != 0)
+    if show_clock:
+        tz_label = dt_uk.tzname() or "UK"
+        display = f"{dt_uk.day} {dt_uk.strftime('%b %Y, %H:%M')} {tz_label}"
+        iso_val = dt_uk.isoformat(timespec="seconds")
+    else:
+        display = f"{dt_uk.day} {dt_uk.strftime('%b %Y')}"
+        iso_val = dt_uk.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+    return display, iso_val, True
+
+
+def parse_flexible_datetime(raw: str) -> tuple[str, str, bool] | None:
+    if not raw:
+        return None
+    s = re.sub(r"\s+", " ", raw).strip()
+    if len(s) < 6 or s.upper() == "N/A":
+        return None
+
+    has_clock = bool(re.search(r"(?:T|\s)\d{1,2}:\d{2}", s))
+
+    # 1. ISO 8601
+    iso_candidate = s.replace("Z", "+00:00") if s.endswith("Z") else s
+    try:
+        dt = datetime.fromisoformat(iso_candidate)
+        return _format_uk_datetime(dt, has_clock)
+    except ValueError:
+        pass
+
+    # 2. RFC 2822 (RSS <pubDate>)
+    try:
+        dt = parsedate_to_datetime(s)
+        if dt is not None:
+            return _format_uk_datetime(dt, True)
+    except Exception:
+        pass
+
+    # 3. Human-readable UK / US / numeric dates
+    cleaned = re.sub(r"^(?:published|posted|released|updated|date)\s*(?:on|:)?\s*", "", s, flags=re.I)
+    cleaned = re.sub(r"^(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?:day)?,?\s+", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"\b(\d{1,2})(?:st|nd|rd|th)\b", r"\1", cleaned, flags=re.I)
+    cleaned = re.sub(r"\bSept\b", "Sep", cleaned, flags=re.I).strip(" .,|-–—")
+
+    for fmt in (
+        "%d %B %Y", "%d %b %Y", "%d %B, %Y", "%d %b, %Y",
+        "%B %d, %Y", "%b %d, %Y", "%B %d %Y", "%b %d %Y",
+        "%d/%m/%Y", "%d.%m.%Y", "%d-%m-%Y", "%Y/%m/%d",
+    ):
+        try:
+            dt = datetime.strptime(cleaned, fmt)
+            return _format_uk_datetime(dt, False)
+        except ValueError:
+            continue
+
+    return None
+
+
+def search_inline_date(text: str) -> tuple[str, str, bool] | None:
+    if not text:
+        return None
+    for pat in INLINE_DATE_PATTERNS:
+        m = pat.search(text)
+        if m:
+            parsed = parse_flexible_datetime(m.group(1))
+            if parsed:
+                return parsed
+    return None
+
+
+def _collect_jsonld_dates(node, tier1: list[str], tier2: list[str]) -> None:
+    if isinstance(node, list):
+        for item in node:
+            _collect_jsonld_dates(item, tier1, tier2)
+        return
+    if not isinstance(node, dict):
+        return
+
+    raw_type = node.get("@type", "")
+    types_set = {
+        t.lower() for t in (raw_type if isinstance(raw_type, list) else [str(raw_type)]) if isinstance(t, str)
+    }
+
+    if not (types_set & SKIP_LD_TYPES):
+        date_val = node.get("datePublished") or node.get("dateCreated")
+        if isinstance(date_val, str) and date_val.strip():
+            if types_set & ARTICLE_LD_TYPES:
+                tier1.append(date_val.strip())
+            elif (types_set & PAGE_LD_TYPES) or not types_set:
+                tier2.append(date_val.strip())
+
+    for val in node.values():
+        if isinstance(val, (dict, list)):
+            _collect_jsonld_dates(val, tier1, tier2)
+
+
+def extract_url_date_fallback(url: str) -> tuple[str, str, bool] | None:
+    path = urlparse(url).path.lower()
+    # Full numeric date in URL path: /2026/12/18/
+    m_full = re.search(r"/(20[12]\d)/(0?[1-9]|1[0-2])/(0?[1-9]|[12]\d|3[01])(?:/|-|$)", path)
+    if m_full:
+        y, mo, d = int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3))
+        try:
+            return _format_uk_datetime(datetime(y, mo, d), False)
+        except ValueError:
+            pass
+
+    # Year + Month name or number in URL path: /2026/december/ or /2026/12/
+    m_ym = re.search(
+        r"/(20[12]\d)/(0?[1-9]|1[0-2]|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+        r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:/|$)",
+        path,
+    )
+    if m_ym:
+        y = int(m_ym.group(1))
+        raw_m = m_ym.group(2)
+        mo = int(raw_m) if raw_m.isdigit() else MONTH_MAP.get(raw_m, 0)
+        if 1 <= mo <= 12 and 2018 <= y <= datetime.now(timezone.utc).year + 1:
+            dt = datetime(y, mo, 1, tzinfo=UK_TZ)
+            return dt.strftime("%b %Y"), dt.isoformat(timespec="seconds"), False
+
+    return None
+
+
+def extract_article_published_date(url: str, soup: BeautifulSoup) -> tuple[str, str, bool]:
+    # 1. Structured JSON-LD
+    tier1_ld: list[str] = []
+    tier2_ld: list[str] = []
+    for script in soup.find_all("script", attrs={"type": re.compile(r"ld\+json", re.I)}):
+        raw_json = script.string or script.get_text()
+        if not raw_json:
+            continue
+        try:
+            _collect_jsonld_dates(json.loads(raw_json), tier1_ld, tier2_ld)
+        except Exception:
+            continue
+
+    for candidate in tier1_ld + tier2_ld:
+        parsed = parse_flexible_datetime(candidate)
+        if parsed:
+            return parsed
+
+    # 2. HTML <meta> tags
+    for key in META_DATE_KEYS:
+        for attr in ("property", "name", "itemprop"):
+            tag = soup.find("meta", attrs={attr: re.compile(rf"^{re.escape(key)}$", re.I)})
+            if tag and tag.get("content"):
+                parsed = parse_flexible_datetime(tag["content"])
+                if parsed:
+                    return parsed
+
+    # 3. <time> elements (prefer inside <article> or <main>)
+    main_scope = soup.find("article") or soup.find("main") or soup
+    for scope in (main_scope, soup):
+        for t_tag in scope.find_all("time"):
+            for val in (t_tag.get("datetime", ""), t_tag.get_text(" ", strip=True)):
+                parsed = parse_flexible_datetime(val) or search_inline_date(val)
+                if parsed:
+                    return parsed
+
+    # 4. Visible date classes or opening dateline inside main content
+    date_class_re = re.compile(r"(?:post|entry|article|press|publish|release|news|meta)[-_]?(?:date|time)|\bdate\b", re.I)
+    for el in main_scope.find_all(["span", "div", "p", "small"], attrs={"class": date_class_re})[:10]:
+        txt = el.get_text(" ", strip=True)
+        if len(txt) <= 90:
+            parsed = parse_flexible_datetime(txt) or search_inline_date(txt)
+            if parsed:
+                return parsed
+
+    opening_text = main_scope.get_text(" ", strip=True)[:700]
+    inline_hit = search_inline_date(opening_text)
+    if inline_hit:
+        return inline_hit
+
+    # 5. URL date fallback
+    url_hit = extract_url_date_fallback(url)
+    if url_hit:
+        return url_hit
+
+    return "", "", False
+
 
 class BatchDigestItem(BaseModel):
     item_id: int
@@ -181,6 +415,7 @@ class BatchDigestItem(BaseModel):
     broadcaster_or_streamer: str
     deal_stage: str
     key_talent: str
+    published_date_hint: str
     summary: str
 
 
@@ -371,10 +606,14 @@ async def discover_direct_links(client: httpx.AsyncClient, source: dict) -> list
     return found
 
 
-async def fetch_article_text(client: httpx.AsyncClient, url: str) -> tuple[str, str]:
+async def fetch_article_text(client: httpx.AsyncClient, url: str) -> tuple[str, str, str, str, bool]:
     resp = await client.get(url)
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
+
+    # Extract original publication timestamp BEFORE stripping <script> and <header> tags
+    pub_display, pub_iso, pub_exact = extract_article_published_date(str(resp.url), soup)
+
     og = soup.find("meta", property="og:title")
     og_title = og["content"].strip() if (og and og.get("content")) else ""
     h1 = soup.find("h1")
@@ -395,10 +634,12 @@ async def fetch_article_text(client: httpx.AsyncClient, url: str) -> tuple[str, 
         for p in (container.find_all("p") if container else [])
         if len(p.get_text(strip=True)) > 35
     ]
-    return title, "\n\n".join(paragraphs)[:3500]
+    return title, "\n\n".join(paragraphs)[:3500], pub_display, pub_iso, pub_exact
 
 
-async def fetch_watchlist_rss(client: httpx.AsyncClient, group: dict) -> list[dict]:
+async def fetch_watchlist_rss(
+    client: httpx.AsyncClient, group: dict, rss_date_lookup: dict[str, tuple[str, str]]
+) -> list[dict]:
     quoted = " OR ".join(f'"{c}"' for c in group["companies"])
     query = f'({quoted}) (TV OR series OR commission OR BBC OR ITV OR "Channel 4" OR Sky OR Netflix) when:7d'
     rss_url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=en-GB&gl=GB&ceid=GB:en"
@@ -410,6 +651,15 @@ async def fetch_watchlist_rss(client: httpx.AsyncClient, group: dict) -> list[di
         title = (item_el.findtext("title") or "").strip()
         link = (item_el.findtext("link") or "").strip()
         pub_source = (item_el.findtext("source") or "Trade Press").strip()
+        raw_pub = (item_el.findtext("pubDate") or "").strip()
+        parsed_pub = parse_flexible_datetime(raw_pub)
+        pub_display = parsed_pub[0] if parsed_pub else ""
+        pub_iso = parsed_pub[1] if parsed_pub else ""
+        pub_exact = bool(parsed_pub and parsed_pub[2])
+
+        if link and pub_display:
+            rss_date_lookup[link] = (pub_display, pub_iso)
+
         clean_desc = BeautifulSoup(item_el.findtext("description") or "", "html.parser").get_text(" ", strip=True)
         if title and link:
             items.append({
@@ -417,6 +667,7 @@ async def fetch_watchlist_rss(client: httpx.AsyncClient, group: dict) -> list[di
                 "text": f"Published via {pub_source}. {clean_desc}",
                 "source": f"{group['name']} ({pub_source})",
                 "category": group["category"], "hint": "",
+                "pub_display": pub_display, "pub_iso": pub_iso, "pub_exact": pub_exact,
             })
     return items
 
@@ -441,6 +692,7 @@ def extract_batch_with_ai(ai_client, batch: list[dict]) -> dict[int, BatchDigest
                 show_title="Add GEMINI_API_KEY in GitHub Secrets for AI extraction",
                 production_company=c.get("hint") or c["source"],
                 broadcaster_or_streamer="N/A", deal_stage="Raw Scrape", key_talent="N/A",
+                published_date_hint="N/A",
                 summary=(c["text"].split("\n\n")[0][:220] + "...") if c["text"] else "Headline captured.",
             )
             for idx, c in enumerate(batch)
@@ -449,11 +701,18 @@ def extract_batch_with_ai(ai_client, batch: list[dict]) -> dict[int, BatchDigest
     blocks = []
     for idx, c in enumerate(batch):
         hint_txt = f"Matched Producer Hint: {c['hint']}\n" if c.get("hint") else ""
-        blocks.append(f"=== ITEM {idx} ===\nSource: {c['source']}\n{hint_txt}Headline: {c['title']}\nContent:\n{c['text'][:2200]}")
+        date_txt = f"Detected Page Date: {c['pub_display']}\n" if c.get("pub_display") else ""
+        blocks.append(
+            f"=== ITEM {idx} ===\nSource: {c['source']}\n{hint_txt}{date_txt}"
+            f"Headline: {c['title']}\nContent:\n{c['text'][:2200]}"
+        )
 
     prompt = (
         "Extract UK TV production briefing facts for each numbered item below. "
         "Return one entry per item_id. Use 'N/A' for unknown fields. "
+        "For published_date_hint, return the press release publication date as YYYY-MM-DD "
+        "ONLY if explicitly stated in the dateline/text (do not confuse future show air dates "
+        "with the press release publication date); otherwise return 'N/A'. "
         "Set is_tv_production_news to false if an item is a static company bio/team/privacy page, "
         "live stand-up tour or theatre ticket ad, unrelated corporate finance, sports schedule, "
         "broadband product, or off-topic news.\n\n" + "\n\n".join(blocks)
@@ -506,13 +765,17 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
   .comp-item { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; padding: 0.55rem 0.7rem; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 0.45rem; background: #f8fafc; font-size: 0.84rem; }
   .mode-direct { background: #dcfce7; color: #166534; font-weight: 600; padding: 0.12rem 0.45rem; border-radius: 4px; font-size: 0.76rem; }
   .mode-watch { background: #fef3c7; color: #92400e; font-weight: 600; padding: 0.12rem 0.45rem; border-radius: 4px; font-size: 0.76rem; }
-  .filters { display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 1rem 0; align-items: center; }
+  .filters { display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 1rem 0 0.6rem; align-items: center; }
+  .sub-filters { display: flex; gap: 0.6rem; flex-wrap: wrap; margin: 0 0 1rem; align-items: center; }
   .pill { padding: 0.35rem 0.75rem; border-radius: 999px; font-size: 0.82rem; font-weight: 500; }
   .pill.active { background: #0f172a; color: #fff; border-color: #0f172a; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 1.1rem; margin-bottom: 0.85rem; }
-  .meta { font-size: 0.8rem; color: var(--muted); display: flex; gap: 0.65rem; align-items: center; flex-wrap: wrap; }
+  .meta { font-size: 0.8rem; color: var(--muted); display: flex; gap: 0.55rem; align-items: center; flex-wrap: wrap; }
   .badge { background: #e0f2fe; color: #0369a1; font-weight: 600; padding: 0.15rem 0.5rem; border-radius: 4px; }
+  .pub-tag { background: #ecfdf5; color: #065f46; font-weight: 600; padding: 0.15rem 0.55rem; border-radius: 4px; border: 1px solid #a7f3d0; }
+  .pub-tag.unlisted { background: #f8fafc; color: #64748b; border-color: #cbd5e1; font-weight: 500; }
   .cat-tag { background: #f1f5f9; color: #334155; padding: 0.15rem 0.5rem; border-radius: 4px; }
+  .scan-note { margin-left: auto; font-size: 0.77rem; color: #64748b; }
   .card h3 { margin: 0.45rem 0; font-size: 1.06rem; }
   .card h3 a { color: var(--text); text-decoration: none; }
   .card h3 a:hover { color: var(--accent); text-decoration: underline; }
@@ -600,7 +863,20 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
     <button class="pill" onclick="setCat('Entertainment, Reality & Unscripted', this)">Unscripted</button>
     <button class="pill" onclick="setCat('Factual, Documentary & Natural History', this)">Factual</button>
     <button class="pill" onclick="setCat('Animation & Kids', this)">Animation & Kids</button>
-    <input type="search" id="searchBox" placeholder="Filter by show, producer, network..." oninput="renderItems()" style="margin-left:auto;min-width:220px;">
+  </div>
+
+  <div class="sub-filters">
+    <select id="dateWindowSel" onchange="renderItems()" style="font-size:0.83rem;">
+      <option value="ALL">All Release Dates</option>
+      <option value="24">Released Last 24 Hours</option>
+      <option value="168">Released Last 7 Days</option>
+      <option value="720">Released Last 30 Days</option>
+    </select>
+    <select id="sortSel" onchange="renderItems()" style="font-size:0.83rem;">
+      <option value="published">Sort: Newest Release First</option>
+      <option value="scanned">Sort: Recently Scanned First</option>
+    </select>
+    <input type="search" id="searchBox" placeholder="Filter by show, producer, network..." oninput="renderItems()" style="margin-left:auto;min-width:230px;flex:1;max-width:340px;">
   </div>
 
   <div id="feed"></div>
@@ -677,7 +953,7 @@ function refreshHeader() {
   document.getElementById('patBadge').textContent = getPat()
     ? 'Browser Controls: Unlocked ✓'
     : 'Browser Controls: Locked (paste token once)';
-  setStatus(`Last updated: ${DATA.last_run} · Scheduled daily scan runs automatically every morning.`);
+  setStatus(`Last scan: ${DATA.last_run} · Cards show original press release date & sort newest-release-first.`);
 }
 
 function renderCustomCompanies() {
@@ -709,23 +985,51 @@ function setCat(cat, btn) {
 
 function renderItems() {
   const q = document.getElementById('searchBox').value.toLowerCase().trim();
-  const filtered = (DATA.items || []).filter(it => {
+  const winVal = document.getElementById('dateWindowSel').value;
+  const sortMode = document.getElementById('sortSel').value;
+  const nowMs = Date.now();
+
+  let filtered = (DATA.items || []).filter(it => {
     if (activeCat !== 'ALL' && it.category !== activeCat) return false;
+    if (winVal !== 'ALL') {
+      const ts = it.published_iso ? Date.parse(it.published_iso) : NaN;
+      if (Number.isNaN(ts)) return false;
+      const ageHours = (nowMs - ts) / 3600000;
+      if (ageHours > parseInt(winVal, 10)) return false;
+    }
     if (!q) return true;
-    return [it.headline, it.show_title, it.production_company, it.broadcaster_or_streamer, it.summary, it.source]
+    return [it.headline, it.show_title, it.production_company, it.broadcaster_or_streamer, it.summary, it.source, it.published_at]
       .join(' ').toLowerCase().includes(q);
   });
+
+  filtered = [...filtered].sort((a, b) => {
+    if (sortMode === 'published') {
+      const ta = a.published_iso ? Date.parse(a.published_iso) : -Infinity;
+      const tb = b.published_iso ? Date.parse(b.published_iso) : -Infinity;
+      if (tb !== ta) return tb - ta;
+    }
+    const fa = a.found_iso ? Date.parse(a.found_iso) : 0;
+    const fb = b.found_iso ? Date.parse(b.found_iso) : 0;
+    return fb - fa;
+  });
+
   const feed = document.getElementById('feed');
   if (!filtered.length) {
-    feed.innerHTML = '<div class="card" style="color:#475569;">No matching cards currently displayed.</div>';
+    feed.innerHTML = '<div class="card" style="color:#475569;">No matching cards for this filter.</div>';
     return;
   }
-  feed.innerHTML = filtered.map(it => `
+  feed.innerHTML = filtered.map(it => {
+    const pubLabel = it.published_at || 'Date unlisted';
+    const isUnlisted = pubLabel === 'Date unlisted' || pubLabel.startsWith('Recent');
+    const pubClass = isUnlisted ? 'pub-tag unlisted' : 'pub-tag';
+    const pubPrefix = isUnlisted ? '' : 'Released ';
+    return `
     <div class="card">
       <div class="meta">
         <span class="badge">${esc(it.deal_stage)}</span>
+        <span class="${pubClass}">${pubPrefix}${esc(pubLabel)}</span>
         <span class="cat-tag">${esc(it.category)}</span>
-        <span>Via: <strong>${esc(it.source)}</strong> · ${esc(it.found_at)}</span>
+        <span class="scan-note">Via <strong>${esc(it.source)}</strong> · Scanned ${esc(it.found_at)}</span>
       </div>
       <h3><a href="${esc(it.url)}" target="_blank" rel="noopener">${esc(it.headline)}</a></h3>
       <p class="summary">${esc(it.summary)}</p>
@@ -735,7 +1039,8 @@ function renderItems() {
         <div><strong>Broadcaster/Streamer:</strong> ${esc(it.broadcaster_or_streamer)}</div>
         <div><strong>Key Talent:</strong> ${esc(it.key_talent)}</div>
       </div>
-    </div>`).join('');
+    </div>`;
+  }).join('');
 }
 
 function requirePat() {
@@ -923,11 +1228,49 @@ def write_static_site(state: dict, custom_list: list[dict]) -> None:
     (SITE_DIR / "index.html").write_text(html_out, encoding="utf-8")
 
 
+async def backfill_legacy_item_dates(
+    client: httpx.AsyncClient,
+    items: list[dict],
+    rss_date_lookup: dict[str, tuple[str, str]],
+    sem: asyncio.Semaphore,
+) -> None:
+    missing = [it for it in items if "published_at" not in it]
+    if not missing:
+        return
+
+    print(f"Backfilling original release dates for {len(missing)} existing card(s)...")
+
+    async def backfill_one(card: dict) -> None:
+        url = card.get("url", "")
+        if url in rss_date_lookup:
+            card["published_at"], card["published_iso"] = rss_date_lookup[url]
+            return
+        if "news.google.com" in url:
+            card["published_at"] = "Recent (RSS)"
+            card["published_iso"] = ""
+            return
+        async with sem:
+            try:
+                resp = await client.get(url)
+                resp.raise_for_status()
+                soup = BeautifulSoup(resp.text, "html.parser")
+                pub_disp, pub_iso, _ = extract_article_published_date(str(resp.url), soup)
+                card["published_at"] = pub_disp or "Date unlisted"
+                card["published_iso"] = pub_iso
+            except Exception:
+                card["published_at"] = "Date unlisted"
+                card["published_iso"] = ""
+
+    await asyncio.gather(*(backfill_one(c) for c in missing))
+
+
 async def run_cloud_job(mode: str, max_per_source: int) -> None:
     state = load_state()
     custom_list = load_custom_companies()
     seen_set = set(state["seen"])
-    now_label = datetime.now(timezone.utc).strftime("%d %b %Y %H:%M UTC")
+    now_dt = datetime.now(UK_TZ)
+    now_label = f"{now_dt.day} {now_dt.strftime('%b %Y, %H:%M')} {now_dt.tzname() or 'UK'}"
+    now_iso = now_dt.isoformat(timespec="seconds")
 
     if mode == "clear":
         state["items"] = []
@@ -938,8 +1281,9 @@ async def run_cloud_job(mode: str, max_per_source: int) -> None:
         print("Cleared displayed digest items.")
         return
 
+    rss_date_lookup: dict[str, tuple[str, str]] = {}
+
     async with httpx.AsyncClient(follow_redirects=True, timeout=15.0, headers=HTTP_HEADERS) as http:
-        # Probe any newly added browser companies that have not been checked yet
         custom_changed = False
         for entry in custom_list:
             if entry.get("probed") is False:
@@ -995,10 +1339,11 @@ async def run_cloud_job(mode: str, max_per_source: int) -> None:
                     newly_seen.extend(unseen[effective_max:])
                 for url in unseen[:effective_max]:
                     try:
-                        title, text = await fetch_article_text(http, url)
+                        title, text, pub_disp, pub_iso, pub_exact = await fetch_article_text(http, url)
                         candidates.append({
                             "url": url, "title": title, "text": text,
                             "source": source["name"], "category": source["category"], "hint": "",
+                            "pub_display": pub_disp, "pub_iso": pub_iso, "pub_exact": pub_exact,
                         })
                     except Exception as exc:
                         print(f"  ! [{source['name']}] Read failed: {exc}")
@@ -1006,7 +1351,7 @@ async def run_cloud_job(mode: str, max_per_source: int) -> None:
         async def scan_watchlist(group: dict) -> None:
             async with sem:
                 try:
-                    rss_items = await fetch_watchlist_rss(http, group)
+                    rss_items = await fetch_watchlist_rss(http, group, rss_date_lookup)
                 except Exception as exc:
                     print(f"  [Skip RSS] {group['name']}: {exc}")
                     return
@@ -1038,7 +1383,7 @@ async def run_cloud_job(mode: str, max_per_source: int) -> None:
                             newly_seen.append(url)
                         continue
                     try:
-                        title, text = await fetch_article_text(http, url)
+                        title, text, pub_disp, pub_iso, pub_exact = await fetch_article_text(http, url)
                         matches, category = match_tracked_entities(title, text, all_entities)
                         if not matches:
                             newly_seen.append(url)
@@ -1049,6 +1394,7 @@ async def run_cloud_job(mode: str, max_per_source: int) -> None:
                             "url": url, "title": title, "text": text,
                             "source": f"{bcast['name']} (matched: {hint})",
                             "category": category or "Major Groups", "hint": hint,
+                            "pub_display": pub_disp, "pub_iso": pub_iso, "pub_exact": pub_exact,
                         })
                     except Exception:
                         continue
@@ -1058,6 +1404,9 @@ async def run_cloud_job(mode: str, max_per_source: int) -> None:
             *(scan_watchlist(g) for g in all_watchlists),
             *(scan_broadcaster(b) for b in BROADCASTER_SOURCES),
         )
+
+        # Backfill original dates onto any cards saved by the earlier script version
+        await backfill_legacy_item_dates(http, state["items"], rss_date_lookup, sem)
 
     seen_set.update(newly_seen)
 
@@ -1091,6 +1440,13 @@ async def run_cloud_job(mode: str, max_per_source: int) -> None:
                         if "cake" in (item.production_company + cand["title"]).lower()
                         else cand["category"]
                     )
+                    pub_display = cand.get("pub_display", "")
+                    pub_iso = cand.get("pub_iso", "")
+                    if not cand.get("pub_exact") and item.published_date_hint:
+                        ai_parsed = parse_flexible_datetime(item.published_date_hint)
+                        if ai_parsed:
+                            pub_display, pub_iso, _ = ai_parsed
+
                     new_cards.append({
                         "url": cand["url"],
                         "category": cat,
@@ -1102,7 +1458,10 @@ async def run_cloud_job(mode: str, max_per_source: int) -> None:
                         "deal_stage": item.deal_stage,
                         "key_talent": item.key_talent,
                         "summary": item.summary,
+                        "published_at": pub_display or "Date unlisted",
+                        "published_iso": pub_iso,
                         "found_at": now_label,
+                        "found_iso": now_iso,
                     })
         except Exception as exc:
             print(f"  ! Batch {b_idx + 1} error: {exc}")
@@ -1116,7 +1475,13 @@ async def run_cloud_job(mode: str, max_per_source: int) -> None:
     existing_by_url = {it["url"]: it for it in state["items"]}
     for card in reversed(new_cards):
         existing_by_url.pop(card["url"], None)
-    state["items"] = new_cards + list(existing_by_url.values())
+
+    combined = new_cards + list(existing_by_url.values())
+    combined.sort(
+        key=lambda x: (x.get("published_iso") or "", x.get("found_iso") or ""),
+        reverse=True,
+    )
+    state["items"] = combined
     state["seen"] = list(seen_set)
     state["last_run"] = f"{now_label} (+{len(new_cards)} new)"
 
