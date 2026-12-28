@@ -1,1 +1,84 @@
+name: UK TV Digest
 
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Action to run"
+        required: false
+        default: "scan"
+        type: choice
+        options:
+          - scan
+          - seed
+          - probe
+          - clear
+      max_per_source:
+        description: "Max new articles per source"
+        required: false
+        default: "5"
+        type: string
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: tv-digest-pipeline
+  cancel-in-progress: false
+
+jobs:
+  scan_and_build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -q httpx beautifulsoup4 pydantic google-genai
+
+      - name: Run TV Digest Engine
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RUN_MODE: ${{ github.event.inputs.mode }}
+          RUN_MAX: ${{ github.event.inputs.max_per_source }}
+        run: |
+          python digest_cloud.py --mode "${RUN_MODE:-scan}" --max "${RUN_MAX:-5}"
+
+      - name: Save updated state to repository
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add custom_companies.json digest_state.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Update TV digest state [skip ci]"
+            git pull --rebase -X ours origin main
+            git push origin HEAD:main
+          fi
+
+      - name: Upload static site artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: scan_and_build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
